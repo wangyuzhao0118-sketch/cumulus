@@ -55,7 +55,7 @@ cumulus fetch drive:datasets/cats   # Drive → VM 本地盘（Drive API 多连�
 cumulus job start --name train --cwd proj --pull /content/proj/runs --down-after -- python train.py
 cumulus job logs 1 -f               # 后台任务的日志；job list / wait / kill
 cumulus forward 6006                # 把 VM 端口转发到本机（TensorBoard 等）
-cumulus pull proj/runs ./runs       # VM → 本机
+cumulus pull proj/runs .            # VM → 本机（得到 ./runs；最后一个参数是放进哪个目录）
 cumulus account --refresh           # 每个 Colab 账号的 CU 余额，* 是开机用的
 cumulus account add 副号             # 添加账号（打印 Google 登录地址，粘贴授权码完成登录）
 cumulus account use 副号             # 换开机用的账号（要先关机）
@@ -66,11 +66,17 @@ cumulus down                        # 同步出图后关机
 - **给 AI 用**：每个命令都可以加 `--json`，stdout 只输出一个 JSON 对象（出错时 `{"ok": false, "error": "…"}`）；等待过程中的日志和进度写到 stderr（不是终端时每 15 秒一行，免得刷屏）。退出码 0 成功、1 失败（`exec` 原样返回 VM 上命令的退出码）。`up` / `down` / `run` / `download` / `ssd add` 默认等到完成，`--no-wait` 立即返回。
 - **需要人做的一步**：新 VM 挂 Drive 要在浏览器里点「允许」。`up` 会打印授权地址并等待；授权后在终端按回车，或运行 `cumulus drive-continue`。
 - **危险操作**要显式确认：`rm-model` 必须加 `--yes`。令牌（`hf_token` 等）可以用 `config set` 设置，但 `config` 不会把它们显示出来。
-- **给 AI 的使用说明**：`skills/cumulus/SKILL.md` 是一个 Claude Code Skill，写了什么时候用哪个命令、开机花钱要记得关、Drive 授权要用户自己点、删除前要问。装上后 AI 助手会自动按它操作：
+- **给 AI 的使用说明**：`skills/cumulus/` 是一个 Claude Code Skill。`SKILL.md` 写了什么时候用哪个命令、开机花钱要记得关、Drive 授权要用户自己点、删除前要问；`reference/` 里是 ComfyUI 出图、训练和完整命令参考（含 `--json` 字段）。装上后 AI 助手会自动按它操作。
+  - 没有克隆仓库时，直接下载装上：
 
-  ```bash
-  mkdir -p ~/.claude/skills && ln -sf "$PWD/skills/cumulus" ~/.claude/skills/cumulus
-  ```
+    ```bash
+    mkdir -p ~/.claude/skills && curl -fsSL https://github.com/wangyuzhao0118-sketch/cumulus/archive/refs/heads/main.tar.gz | tar -xz -C ~/.claude/skills --strip-components=2 cumulus-main/skills/cumulus
+    ```
+  - 在仓库目录里，可以用链接，跟着仓库更新：
+
+    ```bash
+    mkdir -p ~/.claude/skills && ln -sfn "$PWD/skills/cumulus" ~/.claude/skills/cumulus
+    ```
 - `CUMULUS_CONFIG_DIR=<目录>` 可以用另一套设置（会话名不同就是另一台 VM），测试时不会碰到正在用的 VM。
 
 ## 工作方式
