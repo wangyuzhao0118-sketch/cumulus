@@ -39,6 +39,8 @@ pub struct Config {
     pub ssd_room: BTreeMap<String, u64>,
     /// 开机用的 Colab 账号（accounts.json 里的 id，default = colab CLI 原来登录的那个）
     pub account: String,
+    /// 开机时安装并启动 ComfyUI；关掉就只开 VM（训练、跑脚本用）
+    pub comfy: bool,
 }
 
 /// 方案名：不能有 = | 换行，不能太长
@@ -78,6 +80,7 @@ impl Default for Config {
             ssd_profiles: BTreeMap::new(),
             ssd_room: BTreeMap::new(),
             account: "default".into(),
+            comfy: true,
         }
     }
 }
@@ -156,6 +159,7 @@ impl Config {
                 "ssd_auto" => c.ssd_auto = b,
                 "ssd_learn" => c.ssd_learn = b,
                 "account" if !v.is_empty() => c.account = v,
+                "comfy" => c.comfy = b,
                 "ssd_room" => {
                     c.ssd_room = v
                         .split('|')
@@ -199,9 +203,10 @@ impl Config {
             self.ssd_models.join("|"),
             b(self.ssd_auto),
         ) + &format!(
-            "ssd_learn={}\naccount={}\nssd_room={}\n{}",
+            "ssd_learn={}\naccount={}\ncomfy={}\nssd_room={}\n{}",
             b(self.ssd_learn),
             self.account,
+            b(self.comfy),
             self.ssd_room.iter().map(|(g, n)| format!("{g}:{n}")).collect::<Vec<_>>().join("|"),
             self.ssd_profiles.iter().map(|(n, k)| format!("ssd_profile.{n}={}\n", k.join("|"))).collect::<String>()
         )
@@ -279,6 +284,7 @@ mod tests {
         c.ssd_room.insert("A100".into(), 180 << 30);
         c.ssd_room.insert("L4".into(), 200 << 30);
         c.account = "a1b2".into();
+        c.comfy = false;
         assert_eq!(Config::parse(&c.serialize()), c);
         assert_eq!(Config::parse("gpu=XX\nidle_min=abc\nssd_profile.a|b=x/y\n"), Config::default());
         assert!(valid_profile_name(" Qwen 出图 ") && !valid_profile_name("a=b") && !valid_profile_name(""));

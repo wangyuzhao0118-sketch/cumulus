@@ -8,6 +8,7 @@
 #   qmodel <prompt_id>\t<模型文件名>   排队 / 运行中的工作流用到的模型（客户端据此自动复制到 SSD）
 #   out <相对路径>\t<大小>\t<修改时间>
 #   log <一行 ComfyUI 日志>
+#   job <JSON>                后台任务（见 job.py；开机时客户端把 job.py 放到 /content/.cumulus/）
 import json, os, shutil, subprocess, sys, urllib.request
 
 out_dir = sys.argv[1] if len(sys.argv) > 1 else "/content/ComfyUI/output"
@@ -36,6 +37,14 @@ except Exception:
 try:
     d = shutil.disk_usage("/content")
     print(f"disk {d.used}\t{d.total}")
+except Exception:
+    pass
+
+try:
+    if os.path.exists("/content/.cumulus/job.py"):
+        r = subprocess.run(["python3", "/content/.cumulus/job.py", "list"], capture_output=True, text=True, timeout=10)
+        for l in r.stdout.splitlines():
+            print("job " + l)
 except Exception:
     pass
 

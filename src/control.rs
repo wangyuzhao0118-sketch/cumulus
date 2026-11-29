@@ -226,7 +226,10 @@ fn dispatch(e: &Engine, req: &Value) -> Result<Value> {
                 Phase::Running => Ok(json!({"started": false, "note": "已经在运行"})),
                 p if p.busy() && p != Phase::Stopping => Ok(json!({"started": false, "note": format!("正在进行：{}", p.label())})),
                 _ => {
-                    e.start();
+                    match req.get("comfy").and_then(Value::as_bool) {
+                        Some(c) => e.start_with(c),
+                        None => e.start(),
+                    }
                     Ok(json!({"started": true}))
                 }
             }
@@ -407,6 +410,23 @@ fn dispatch(e: &Engine, req: &Value) -> Result<Value> {
             e.set_config(c.clone());
             Ok(config_json(&c))
         }
+        "comfy_start" => {
+            need_running(e)?;
+            e.start_comfy()?;
+            Ok(json!({}))
+        }
+        "forward" => {
+            need_running(e)?;
+            let remote = req.get("remote").and_then(Value::as_u64).filter(|p| (1..65536).contains(p)).ok_or_else(|| anyhow!("要转发的 VM 端口不对"))? as u16;
+            let local = req.get("local").and_then(Value::as_u64).map(|p| p as u16);
+            let port = e.forward_add(remote, local)?;
+            Ok(json!({"local": port, "remote": remote, "url": format!("http://127.0.0.1:{port}")}))
+        }
+        "forward_rm" => {
+            let remote = req.get("remote").and_then(Value::as_u64).ok_or_else(|| anyhow!("缺少 VM 端口"))? as u16;
+            e.forward_remove(remote)?;
+            Ok(json!({}))
+        }
         "accounts" => {
             if req.get("refresh").and_then(Value::as_bool).unwrap_or(false) {
                 e.refresh_accounts();
@@ -544,6 +564,7 @@ fn status(e: &Engine) -> Value {
     json!({
         "owner": OWNER.get().copied().unwrap_or("?"),
         "session": cfg.session,
+        "account_id": crate::remote::account(),
         "phase": phase_key(&phase),
         "phase_label": phase.label(),
         "error": match &phase { Phase::Failed(m) => json!(m), _ => Value::Null },
@@ -552,13 +573,17 @@ fn status(e: &Engine) -> Value {
         "hardware": s.hardware,
         "gpu_setting": cfg.gpu,
         "comfy_up": s.comfy_up,
-        "comfy_url": if running { json!(format!("http://127.0.0.1:{}", s.local_port)) } else { Value::Null },
+        "comfy_url": if running && s.comfy_mode { json!(format!("http://127.0.0.1:{}", s.local_port)) } else { Value::Null },
         "local_port": s.local_port,
         "drive": {"enabled": cfg.mount_drive, "mounted": s.drive_ok, "root": cfg.drive_root, "auth_url": s.drive_auth_url},
         "uptime_s": opt_secs(s.up_since.map(|t| t.elapsed())),
         "idle_shutdown_in_s": opt_secs(idle),
         "max_shutdown_in_s": opt_secs(max),
         "cu": {"balance": s.usage.balance, "rate_per_hour": s.usage.rate},
+        "comfy_mode": s.comfy_mode,
+        "comfy_booting": s.comfy_booting,
+        "jobs": s.jobs.iter().map(|j| j.to_json()).collect::<Vec<_>>(),
+        "forwards": s.forwards.iter().map(|(l, r)| json!({"local": l, "remote": r, "url": format!("http://127.0.0.1:{l}")})).collect::<Vec<_>>(),
         "account": s.accounts.iter().find(|a| a.id == crate::remote::account()).map(|a| json!({"id": a.id, "name": a.name, "email": a.email})),
         "gpu": s.gpu.as_ref().map(|g| json!({"name": g.name, "util": g.util, "mem_used_mb": g.mem_used, "mem_total_mb": g.mem_total, "temp_c": g.temp, "power_w": g.power})),
         "mem": {"used": s.mem.0, "total": s.mem.1},

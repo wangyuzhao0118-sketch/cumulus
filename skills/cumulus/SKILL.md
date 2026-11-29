@@ -1,9 +1,9 @@
 ---
 name: cumulus
-description: 用 Cumulus 命令行在 Google Colab 上跑 ComfyUI：开关 GPU、提交工作流出图 / 出视频、管理 Google Drive 里的模型、把模型复制到 VM 本地 SSD 加速。用户想用 ComfyUI 生成图片或视频、下载模型、查看 Colab GPU 状态或 CU 余额、开机关机时使用。
+description: 用 Cumulus 命令行操作 Google Colab 上的 GPU VM：跑 ComfyUI 出图 / 出视频，也可以只当 GPU 机器用（模型训练、跑脚本、处理数据）；本机、VM、Google Drive 之间传文件；后台跑长任务、跑完拉回结果并自动关机；转发 TensorBoard 等端口；查看各账号 CU 余额。用户想用 Colab 的 GPU 做任何事、在 Colab 上训练模型、上传下载 Drive 里的数据、生成图片或视频时使用。
 ---
 
-# Cumulus：Colab 上的 ComfyUI
+# Cumulus：Colab 上的 GPU（ComfyUI、训练、跑脚本）
 
 `cumulus` 是 Cumulus（macOS 应用）自带的命令行。所有命令都交给正在掌管 VM 的进程执行（开着窗口就是窗口里的程序，否则自动起一个后台进程），所以和窗口互不冲突，界面会同步显示你做的事。
 
@@ -18,7 +18,7 @@ cumulus status --json
 ## 约定
 
 - **加 `--json`**：stdout 只有一个 JSON 对象，出错时是 `{"ok": false, "error": "..."}`，退出码 1。等待中的日志和进度在 stderr。
-- **会等到完成的命令**：`up`、`down`、`run`、`download`、`ssd add`、`ssd from`、`ssd profile use`。它们可能要几分钟，放到后台跑，或者设足够长的超时；加 `--no-wait` 会立即返回。
+- **会等到完成的命令**：`up`、`down`、`run`、`download`、`ssd add`、`ssd from`、`ssd profile use`、`push`、`pull`、`fetch`、`comfy start`、`job wait`。它们可能要几分钟，放到后台跑，或者设足够长的超时；加 `--no-wait` 会立即返回。
 - **`exec` 的退出码**是 VM 上那条命令的退出码。
 
 ## 必须遵守
@@ -83,6 +83,31 @@ cumulus ssd profile use <名字>              # 整组换上：SSD 上只留方�
 
 放不下时命令会直接报错，不会复制一半；这时告诉用户合计多大、能放多少，让用户决定删掉哪些，或者换方案。设置 `ssd_learn`（运行时自动复制，默认开）打开时，ComfyUI 开始跑工作流也会自动把缺的模型复制过去。
 
+## 训练、跑脚本（不用 ComfyUI）
+
+路径写 `drive:<路径>` 表示 Google Drive「我的云端硬盘」里的（VM 上是 `/content/drive/MyDrive/<路径>`）；VM 上不以 `/` 开头的路径都相对 `/content`。VM 关机后本地盘（`/content` 下除 Drive 以外的东西）全部清空。
+
+```bash
+cumulus up --no-comfy                          # 只开 VM（挂 Drive），不装 ComfyUI，十几秒就好
+cumulus push ./my_project .                    # 本机代码 → VM 的 /content/my_project
+cumulus fetch drive:datasets/cats              # Drive 上的数据集 → VM 本地盘 /content/data/cats（比直接读 Drive 快得多）
+cumulus exec 'pip install -r /content/my_project/requirements.txt'
+cumulus job start --name train --cwd my_project --pull /content/my_project/runs -- python train.py --data /content/data/cats
+cumulus job logs 1 -f                          # 跟着看输出（任务结束自动停）
+cumulus job wait 1                             # 等结束；退出码 = 任务的退出码
+cumulus forward 6006                           # TensorBoard → http://127.0.0.1:6006
+cumulus pull my_project/runs ./runs            # VM → 本机（不用 --pull 时手动拉）
+cumulus push ./runs drive:experiments/run1     # 或者存进 Drive
+cumulus ls drive:experiments                   # 看目录，--json 有 name/dir/size/mtime
+```
+
+- **长任务一定用 `job start`**，不要用 `exec` 直接跑：`exec` 在命令行断开时会被中断，`job` 起在 VM 的后台，ssh 断了、电脑睡眠也照跑，输出都在日志里。命令里有 `--` 开头的参数时，前面加 ` -- ` 分隔。
+- **结果别丢**：VM 一关，`/content` 下的东西就没了。训练时让程序把 checkpoint 写到 `drive:` 路径，或者用 `--pull` 让它跑完自动拉回本机（本机 `出图目录/jobs/<编号>-<名字>/`），或者自己 `pull`。
+- **`--down-after`**：任务跑完（并拉回 `--pull` 的结果）后自动关机，适合用户说「跑完就关」的时候。拉回失败就不关机。被 `job kill` 停掉的任务不会触发关机。
+- 后台任务在跑时不会因为闲置自动关机；但「最长开机小时数」（`config get max_hours`）照样生效，训练要跑很久时先跟用户确认、按需 `config set max_hours 0`。
+- 写进 Drive 的文件是后台慢慢上传的，`cumulus down` 关机前会等 Drive 传完；不要用别的方式直接释放 VM。
+- 需要 ComfyUI 时再 `cumulus comfy start`（在开着的 VM 上安装启动，大约 1 分钟）。
+
 ## 典型流程
 
 用户说「用 Flux 出一张猫的图」：
@@ -91,3 +116,10 @@ cumulus ssd profile use <名字>              # 整组换上：SSD 上只留方�
 2. 找到或请用户提供 Flux 的 API 工作流，改提示词和种子，存成新文件。
 3. `cumulus run cat.json --json`，拿到本机图片路径，查看后给用户。
 4. 用户不再出图时 `cumulus down`，或者提醒用户 VM 还开着、多久后会自动关机。
+
+用户说「用 Drive 里的 dataset 训练一下，跑完关机」：
+
+1. `cumulus up --no-comfy`（GPU 用设置里的，没说别换）。
+2. `cumulus push` 代码，`cumulus fetch drive:…` 数据，`cumulus exec` 装依赖。
+3. `cumulus job start --name train --cwd … --pull <结果目录> --down-after -- python train.py …`，告诉用户任务编号。
+4. 隔一阵 `cumulus job list` / `job logs <编号> -n 20` 看进度；跑完后结果在本机 `出图目录/jobs/`，VM 已自动关机。

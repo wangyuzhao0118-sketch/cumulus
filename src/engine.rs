@@ -18,7 +18,11 @@ use crate::remote::{self, Ssh, Usage, fmt_bytes, sh_quote};
 const BOOT_SH: &str = include_str!("../kit/boot.sh");
 const POLL_PY: &str = include_str!("../kit/poll.py");
 const DL_PY: &str = include_str!("../kit/dl.py");
-const CP_PY: &str = include_str!("../kit/cp.py");
+pub const CP_PY: &str = include_str!("../kit/cp.py");
+pub const JOB_PY: &str = include_str!("../kit/job.py");
+pub const FETCH_PY: &str = include_str!("../kit/fetch.py");
+/// VM 上放客户端小脚本的目录（job.py、cp.py，poll.py 和命令行会用）
+pub const KIT_DIR: &str = "/content/.cumulus";
 /// VM 本地 SSD 上的模型目录（boot.sh 把它排在 Drive 前面，同名模型优先从这里读）
 pub const SSD_ROOT: &str = "/content/cumulus_ssd";
 /// 往 SSD 复制时留出的余量（ComfyUI 运行、出图、临时文件要用）
@@ -131,6 +135,73 @@ impl Download {
     }
 }
 
+/// VM 上的后台任务（kit/job.py 管理）
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Job {
+    pub id: String,
+    pub name: String,
+    pub cmd: String,
+    /// running / done / killed / lost
+    pub state: String,
+    pub exit: Option<i64>,
+    pub started: f64,
+    pub ended: Option<f64>,
+    /// 跑完后关机（还没处理过）
+    pub down_after: bool,
+    /// 跑完后拉回本机的 VM 路径（还没处理过）
+    pub pull: Option<String>,
+    /// 日志最后一行
+    pub last: String,
+    pub log_size: u64,
+}
+
+impl Job {
+    pub fn from_json(v: &serde_json::Value) -> Option<Job> {
+        let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let id = s("id");
+        if id.is_empty() {
+            return None;
+        }
+        Some(Job {
+            id,
+            name: s("name"),
+            cmd: s("cmd"),
+            state: s("state"),
+            exit: v.get("exit").and_then(|x| x.as_i64()),
+            started: v.get("started").and_then(|x| x.as_f64()).unwrap_or(0.0),
+            ended: v.get("ended").and_then(|x| x.as_f64()),
+            down_after: v.get("down_after").and_then(|x| x.as_bool()).unwrap_or(false),
+            pull: v.get("pull").and_then(|x| x.as_str()).map(String::from),
+            last: s("last"),
+            log_size: v.get("log_size").and_then(|x| x.as_u64()).unwrap_or(0),
+        })
+    }
+
+    pub fn running(&self) -> bool {
+        self.state == "running"
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "id": self.id, "name": self.name, "cmd": self.cmd, "state": self.state, "exit": self.exit,
+            "started": self.started, "ended": self.ended, "down_after": self.down_after, "pull": self.pull,
+            "last": self.last, "log_size": self.log_size,
+        })
+    }
+
+    /// 「运行中」「完成（0）」这样的说明
+    pub fn state_label(&self) -> String {
+        match self.state.as_str() {
+            "running" => "运行中".into(),
+            "done" if self.exit == Some(0) => "完成".into(),
+            "done" => format!("出错退出（{}）", self.exit.map(|c| c.to_string()).unwrap_or("?".into())),
+            "killed" => "已停止".into(),
+            "lost" => "进程没了（可能内存不够被杀）".into(),
+            x => x.to_string(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Model {
     pub category: String,
@@ -197,6 +268,14 @@ pub struct State {
     pub accounts_busy: bool,
     /// 正在登录的账号
     pub login: Option<Login>,
+    /// 这台 VM 跑不跑 ComfyUI（up --no-comfy 时为 false，只当一台 GPU 机器用）
+    pub comfy_mode: bool,
+    /// 正在 VM 上安装 / 启动 ComfyUI（comfy start）
+    pub comfy_booting: bool,
+    /// VM 上的后台任务
+    pub jobs: Vec<Job>,
+    /// 额外的端口转发：(本机端口, VM 端口)
+    pub forwards: Vec<(u16, u16)>,
 }
 
 /// 登录一个 Colab 账号：拿到授权地址 → 用户在浏览器里登录、复制授权码 → 贴回来
@@ -238,6 +317,10 @@ pub struct Engine {
     /// 登录进程（等着输入授权码）
     login_child: Arc<Mutex<Option<Child>>>,
     login_stdin: Arc<Mutex<Option<ChildStdin>>>,
+    /// 这次开机要不要装 ComfyUI（start 时设）
+    want_comfy: Arc<AtomicBool>,
+    /// 正在处理「跑完后拉回 / 关机」的任务
+    job_handling: Arc<Mutex<HashSet<String>>>,
 }
 
 /// 一组模型放 SSD 要多大：bytes 是已知大小的合计，unknown 是不知道大小的个数，
@@ -290,6 +373,8 @@ impl Engine {
             warm_busy: Arc::new(AtomicBool::new(false)),
             login_child: Arc::new(Mutex::new(None)),
             login_stdin: Arc::new(Mutex::new(None)),
+            want_comfy: Arc::new(AtomicBool::new(true)),
+            job_handling: Arc::new(Mutex::new(HashSet::new())),
         };
         let list = accounts::load();
         let acct = e.config().account;
@@ -444,8 +529,15 @@ impl Engine {
         });
     }
 
-    /// 开机：分配 VM → 连接 → 挂载 Drive → 安装并启动 ComfyUI
+    /// 开机：分配 VM → 连接 → 挂载 Drive → 安装并启动 ComfyUI（设置里关了就不装）
     pub fn start(&self) {
+        let comfy = self.config().comfy;
+        self.start_with(comfy);
+    }
+
+    /// 开机；comfy = false 时只开 VM（挂 Drive），不装 ComfyUI，当一台 GPU 机器用（训练、跑脚本）
+    pub fn start_with(&self, comfy: bool) {
+        self.want_comfy.store(comfy, Ordering::SeqCst);
         let p = self.state().phase();
         if p.busy() && p != Phase::Stopping {
             return;
@@ -464,6 +556,8 @@ impl Engine {
             s.log.clear();
             s.comfy_up = false;
             s.gpu = None;
+            s.jobs.clear();
+            s.forwards.clear();
         });
         std::thread::spawn(move || {
             let cfg = e.config();
@@ -545,7 +639,7 @@ impl Engine {
         *self.master.lock().unwrap() = Some(master);
         *self.ssh.lock().unwrap() = Some(ssh.clone());
         self.edit(|s| s.local_port = port);
-        self.log(format!("已连接，ComfyUI 将转发到 http://127.0.0.1:{port}"));
+        self.log(format!("已连接（ComfyUI 用本机端口 {port}）"));
 
         if cfg.mount_drive {
             self.set_phase(Phase::Mounting);
@@ -558,7 +652,74 @@ impl Engine {
             return;
         }
 
-        self.set_phase(Phase::Booting);
+        // 客户端小脚本放到 VM 上（poll.py 列后台任务、fetch 复制大文件用）；记下这台 VM 跑不跑 ComfyUI
+        let mode = ssh.run(&format!("cat {KIT_DIR}/mode 2>/dev/null"), None, Duration::from_secs(20)).unwrap_or_default();
+        let comfy = if fresh { self.want_comfy.load(Ordering::SeqCst) } else { mode.trim() != "bare" };
+        let kit = format!(
+            "mkdir -p {KIT_DIR} && cd {KIT_DIR} && echo {} > mode && python3 -c 'import sys,json; [open(n,\"w\").write(t) for n,t in json.load(sys.stdin).items()]'",
+            if comfy { "comfy" } else { "bare" }
+        );
+        let files = serde_json::json!({"job.py": JOB_PY, "cp.py": CP_PY});
+        if let Err(err) = ssh.run(&kit, Some(files.to_string().as_bytes()), Duration::from_secs(30)) {
+            self.log(format!("写入辅助脚本失败：{err}"));
+        }
+        self.edit(|s| s.comfy_mode = comfy);
+        if !comfy {
+            self.finish_steps();
+            self.edit(|s| {
+                s.last_active = Some(Instant::now());
+                if s.up_since.is_none() {
+                    s.up_since = Some(Instant::now());
+                }
+            });
+            self.set_phase(Phase::Running);
+            self.log("VM 就绪（没有启动 ComfyUI；需要时运行 cumulus comfy start）");
+            self.notify("VM 已就绪", false);
+            self.monitor(g);
+            return;
+        }
+        if !self.run_comfy(g, &ssh, true) {
+            return;
+        }
+        self.monitor(g);
+    }
+
+    /// 在已经开着的 VM 上装并启动 ComfyUI（up --no-comfy 开的机）
+    pub fn start_comfy(&self) -> anyhow::Result<()> {
+        let (phase, mode, booting) = {
+            let s = self.state();
+            (s.phase(), s.comfy_mode, s.comfy_booting)
+        };
+        if phase != Phase::Running {
+            anyhow::bail!("VM 还没开好");
+        }
+        if mode || booting {
+            anyhow::bail!("ComfyUI 已经在运行或正在启动");
+        }
+        let Some(ssh) = self.ssh() else { anyhow::bail!("没有连接到 VM") };
+        let g = self.gen_.load(Ordering::SeqCst);
+        let e = self.clone();
+        self.edit(|s| s.comfy_booting = true);
+        std::thread::spawn(move || {
+            let _ = ssh.run(&format!("mkdir -p {KIT_DIR} && echo comfy > {KIT_DIR}/mode"), None, Duration::from_secs(20));
+            let ok = e.run_comfy(g, &ssh, false);
+            e.edit(|s| {
+                s.comfy_booting = false;
+                s.comfy_mode = ok;
+            });
+            if !ok {
+                let _ = ssh.run(&format!("echo bare > {KIT_DIR}/mode"), None, Duration::from_secs(20));
+            }
+        });
+        Ok(())
+    }
+
+    /// 在 VM 上跑 boot.sh：安装、启动 ComfyUI。in_boot = 开机流程的一部分（失败时整个开机算失败）
+    fn run_comfy(&self, g: u64, ssh: &Ssh, in_boot: bool) -> bool {
+        let cfg = self.config();
+        if in_boot {
+            self.set_phase(Phase::Booting);
+        }
         self.step("install");
         let nodes = cfg.custom_nodes.split_whitespace().collect::<Vec<_>>().join("\n");
         let mut script = String::new();
@@ -589,14 +750,21 @@ impl Engine {
             }
         });
         if !self.alive(g) {
-            return;
+            return false;
         }
         if !ready {
             let m = fail.or_else(|| res.err().map(|e| e.to_string())).unwrap_or_else(|| "启动脚本中断".into());
             self.log(format!("失败：{m}"));
-            return self.set_phase(Phase::Failed(m));
+            if in_boot {
+                self.set_phase(Phase::Failed(m));
+            } else {
+                self.notify(format!("ComfyUI 没有启动：{m}"), true);
+            }
+            return false;
         }
-        self.finish_steps();
+        if in_boot {
+            self.finish_steps();
+        }
         self.edit(|s| {
             s.comfy_up = true;
             s.last_active = Some(Instant::now());
@@ -604,16 +772,18 @@ impl Engine {
                 s.up_since = Some(Instant::now());
             }
         });
-        self.set_phase(Phase::Running);
+        if in_boot {
+            self.set_phase(Phase::Running);
+        }
         let secs = self.state().boot_secs.unwrap_or(0.0);
-        self.log(format!("ComfyUI 就绪，用时 {secs:.0} 秒"));
+        self.log(if in_boot { format!("ComfyUI 就绪，用时 {secs:.0} 秒") } else { "ComfyUI 就绪".to_string() });
         self.notify("ComfyUI 已就绪", false);
         let cfg = self.config();
         if cfg.ssd_enabled() && cfg.ssd_auto && !cfg.ssd_models.is_empty() {
             self.log(format!("把选中的 {} 个模型复制到本地 SSD", cfg.ssd_models.len()));
             self.ssd_sync();
         }
-        self.monitor(g);
+        true
     }
 
     /// 挂载 Drive。需要授权时把地址交给界面，等用户点「我已授权」；
@@ -773,6 +943,17 @@ impl Engine {
                     let _ = e.sync_outputs(&ssh, Some(deadline));
                 }
             }
+            // 写进 Drive 的文件（训练结果、下载的模型、push 到 drive: 的文件）是后台慢慢上传的，
+            // 关机前让 Drive 把排队的上传做完，不然 VM 一释放就丢了
+            if e.state().drive_ok {
+                e.log("关机前把还没上传完的文件写回 Google Drive…");
+                let session = e.config().session;
+                match remote::kernel_exec(&session, "from google.colab import drive\ndrive.flush_and_unmount()", 900) {
+                    Ok(_) => e.log("Drive 已同步"),
+                    Err(err) => e.log(format!("同步 Drive 没有完成：{err}")),
+                }
+                e.edit(|s| s.drive_ok = false);
+            }
             if let Some(mut i) = e.drive_stdin.lock().unwrap().take() {
                 let _ = i.write_all(b"\n");
             }
@@ -791,6 +972,9 @@ impl Engine {
                         s.gpu = None;
                         s.up_since = None;
                         s.queue = (0, 0);
+                        s.jobs.clear();
+                        s.forwards.clear();
+                        s.comfy_mode = false;
                     });
                     e.log("VM 已释放");
                     e.notify(if reason.is_some() { "已自动关机" } else { "已关机" }, false);
@@ -1202,6 +1386,12 @@ impl Engine {
                         *self.master.lock().unwrap() = Some(c);
                         self.log("已重新连接");
                         fails = 0;
+                        // 额外的端口转发挂在主连接上，重连后补上
+                        for (l, r) in self.state().forwards.clone() {
+                            if let Err(err) = ssh.forward(l, r, false) {
+                                self.log(format!("恢复端口转发 {l} → {r} 失败：{err}"));
+                            }
+                        }
                     }
                     Err(err) => {
                         self.log(format!("重连失败：{err}"));
@@ -1274,7 +1464,8 @@ impl Engine {
             }
             s.comfy_up = p.comfy_up;
             s.queue = p.queue;
-            let busy = p.queue.0 + p.queue.1 > 0 || p.gpu.as_ref().map(|g| g.util >= 20.0).unwrap_or(false);
+            // 后台任务在跑（哪怕只用 CPU，比如处理数据）也不算闲置
+            let busy = p.queue.0 + p.queue.1 > 0 || p.gpu.as_ref().map(|g| g.util >= 20.0).unwrap_or(false) || p.jobs.iter().any(Job::running);
             if busy || s.last_active.is_none() {
                 s.last_active = Some(Instant::now());
             }
@@ -1284,6 +1475,104 @@ impl Engine {
         });
         self.remember_room();
         self.maybe_warm(p.queued);
+        self.update_jobs(p.jobs);
+    }
+
+    // ------------------------------------------------------------ 后台任务
+
+    /// 记下任务状态；刚结束的提示一下；要拉回结果、跑完关机的去处理
+    fn update_jobs(&self, jobs: Vec<Job>) {
+        let old = std::mem::replace(&mut self.state().jobs, jobs.clone());
+        for j in &jobs {
+            if !j.running() && old.iter().any(|o| o.id == j.id && o.running()) {
+                let t = format!("任务 {}（{}）{}", j.id, j.name, j.state_label());
+                self.log(t.clone());
+                self.notify(t, j.exit != Some(0));
+            }
+        }
+        self.edit(|_| {});
+        let any_running = jobs.iter().any(Job::running);
+        for j in jobs.iter().filter(|j| !j.running() && (j.pull.is_some() || j.down_after)) {
+            // 要关机的任务等其他任务都跑完再处理
+            if j.down_after && any_running {
+                continue;
+            }
+            if !self.job_handling.lock().unwrap().insert(j.id.clone()) {
+                continue;
+            }
+            let (e, j) = (self.clone(), j.clone());
+            std::thread::spawn(move || {
+                e.finish_job(&j);
+                e.job_handling.lock().unwrap().remove(&j.id);
+            });
+        }
+    }
+
+    /// 任务跑完：拉回 --pull 指定的结果，标记已处理；带 --down-after 的接着关机
+    fn finish_job(&self, j: &Job) {
+        let Some(ssh) = self.ssh() else { return };
+        let mut pulled_ok = true;
+        if let Some(path) = &j.pull {
+            let dir = PathBuf::from(self.config().output_local).join("jobs").join(format!("{}-{}", j.id, safe_name(&j.name)));
+            self.log(format!("任务 {} 结束，把 {path} 拉回 {}", j.id, dir.display()));
+            match ssh.pull(std::slice::from_ref(path), &dir, |_| {}) {
+                Ok(n) => {
+                    self.log(format!("已拉回 {}（{}）", dir.display(), fmt_bytes(n)));
+                    self.notify(format!("任务 {} 的结果已拉回本机", j.id), false);
+                }
+                Err(err) => {
+                    pulled_ok = false;
+                    self.log(format!("拉回任务 {} 的结果失败：{err}", j.id));
+                    self.notify(format!("拉回任务 {} 的结果失败，VM 先不关", j.id), true);
+                }
+            }
+        }
+        let _ = ssh.run(&format!("python3 {KIT_DIR}/job.py handled {}", sh_quote(&j.id)), None, Duration::from_secs(20));
+        if j.down_after && pulled_ok && self.state().phase() == Phase::Running {
+            self.stop(Some(format!("任务 {}（{}）跑完了", j.id, j.name)));
+        }
+    }
+
+    /// 停掉一个后台任务（界面上的「停止」）
+    pub fn job_kill(&self, id: &str) {
+        let Some(ssh) = self.ssh() else { return };
+        let (e, id) = (self.clone(), id.to_string());
+        std::thread::spawn(move || {
+            if let Err(err) = ssh.run(&format!("python3 {KIT_DIR}/job.py kill {}", sh_quote(&id)), None, Duration::from_secs(60)) {
+                e.notify(format!("停止任务 {id} 失败：{err}"), true);
+            }
+        });
+    }
+
+    // ------------------------------------------------------------ 端口转发
+
+    /// 把 VM 上的端口转发到本机（TensorBoard、Jupyter、自己的 Web 界面等）。返回本机端口
+    pub fn forward_add(&self, remote_port: u16, local: Option<u16>) -> anyhow::Result<u16> {
+        let Some(ssh) = self.ssh().filter(|_| self.state().phase() == Phase::Running) else { anyhow::bail!("VM 没有开着") };
+        if let Some(&(l, _)) = self.state().forwards.iter().find(|f| f.1 == remote_port) {
+            return Ok(l);
+        }
+        let mut port = local.unwrap_or(remote_port);
+        let taken = |p: u16| p == self.state().local_port || self.state().forwards.iter().any(|f| f.0 == p) || !remote::port_free(p);
+        if local.is_some() && taken(port) {
+            anyhow::bail!("本机端口 {port} 被占用");
+        }
+        while taken(port) && port < u16::MAX - 1 {
+            port += 1;
+        }
+        ssh.forward(port, remote_port, false)?;
+        self.edit(|s| s.forwards.push((port, remote_port)));
+        self.log(format!("端口转发：http://127.0.0.1:{port} → VM {remote_port}"));
+        Ok(port)
+    }
+
+    pub fn forward_remove(&self, remote_port: u16) -> anyhow::Result<()> {
+        let Some(&(l, r)) = self.state().forwards.iter().find(|f| f.1 == remote_port) else { anyhow::bail!("没有转发 VM 端口 {remote_port}") };
+        if let Some(ssh) = self.ssh() {
+            let _ = ssh.forward(l, r, true);
+        }
+        self.edit(|s| s.forwards.retain(|f| f.1 != remote_port));
+        Ok(())
     }
 
     /// 开着时量出这种 GPU 的 VM 上能放多少模型，记进设置（变化超过 1 GB 才写）
@@ -2042,6 +2331,12 @@ impl Drop for SlotGuard {
 }
 
 /// pkill -f 的参数是正则；模型名里的 ( ) + [ 等要转义
+/// 用在本机文件夹名里：去掉路径分隔符等
+fn safe_name(s: &str) -> String {
+    let t: String = s.chars().map(|c| if c.is_alphanumeric() || "-_.".contains(c) { c } else { '_' }).take(40).collect();
+    if t.is_empty() { "job".into() } else { t }
+}
+
 fn regex_escape(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
     for c in s.chars() {
@@ -2131,6 +2426,7 @@ pub struct Poll {
     pub log: Vec<String>,
     /// 排队 / 运行中的任务用到的模型：(prompt_id, 文件名)
     pub queued: Vec<(String, String)>,
+    pub jobs: Vec<Job>,
 }
 
 pub fn parse_poll(out: &str) -> Poll {
@@ -2156,6 +2452,10 @@ pub fn parse_poll(out: &str) -> Poll {
         } else if let Some(x) = l.strip_prefix("qmodel ") {
             if let Some((id, n)) = x.split_once('\t') {
                 p.queued.push((id.to_string(), n.to_string()));
+            }
+        } else if let Some(x) = l.strip_prefix("job ") {
+            if let Some(j) = serde_json::from_str(x).ok().as_ref().and_then(Job::from_json) {
+                p.jobs.push(j);
             }
         } else if let Some(x) = l.strip_prefix("log ") {
             p.log.push(x.to_string());

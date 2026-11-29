@@ -2,7 +2,7 @@
 
 <img src="assets/AppIcon.svg" width="96" alt="Cu">
 
-Colab 上 ComfyUI 的 macOS 原生客户端（Rust + GPUI）。一键在 Google Colab 开 GPU、挂载 Google Drive 里的模型、安装并启动 ComfyUI，转发到本机浏览器使用；显示 CU 余额和消耗，闲置自动关机，出图自动同步回本机，可以直接往 Drive 下载模型。
+Colab 上 ComfyUI 的 macOS 原生客户端（Rust + GPUI）。一键在 Google Colab 开 GPU、挂载 Google Drive 里的模型、安装并启动 ComfyUI，转发到本机浏览器使用；显示 CU 余额和消耗，闲置自动关机，出图自动同步回本机，可以直接往 Drive 下载模型。也可以不装 ComfyUI，只当一台 Colab GPU 机器用：命令行传文件（本机 ↔ VM ↔ Drive）、后台跑训练、跑完拉回结果并自动关机，方便 AI 助手操作。
 
 ## 运行
 
@@ -49,6 +49,13 @@ cumulus ssd profile save 视频 --from wan_t2v   # 把一个工作流用到的�
 cumulus ssd profile use 视频         # 整组换上：SSD 上只留方案里的模型
 cumulus exec nvidia-smi             # 在 VM 上执行命令（复用已有连接）
 cumulus config set idle_min 20      # 修改设置
+cumulus up --no-comfy               # 只开 VM 当 GPU 机器用（训练、跑脚本），不装 ComfyUI
+cumulus push ./proj .               # 本机 → VM（目标写 drive:… 就是存进 Drive）
+cumulus fetch drive:datasets/cats   # Drive → VM 本地盘（Drive API 多连接，比读挂载目录快）
+cumulus job start --name train --cwd proj --pull /content/proj/runs --down-after -- python train.py
+cumulus job logs 1 -f               # 后台任务的日志；job list / wait / kill
+cumulus forward 6006                # 把 VM 端口转发到本机（TensorBoard 等）
+cumulus pull proj/runs ./runs       # VM → 本机
 cumulus account --refresh           # 每个 Colab 账号的 CU 余额，* 是开机用的
 cumulus account add 副号             # 添加账号（打印 Google 登录地址，粘贴授权码完成登录）
 cumulus account use 副号             # 换开机用的账号（要先关机）
@@ -85,6 +92,11 @@ cumulus down                        # 同步出图后关机
 - **SSD 方案和容量**：把一组模型存成方案（按工作流分，比如「Qwen 出图」「视频」），点一下整组换上：SSD 上只留方案里的模型，别的删掉腾地方（开着时会先确认），缺的开始复制。可以把当前选择存成方案，也可以在「从工作流导入」里把工作流用到的模型存成方案。每种 GPU 的 VM 上能放多少模型，开机时量出来记在设置里（`ssd_room`），模型大小也记在本机（`models_cache`），所以关机时也能看到「已选 28.5 GB / SSD 可放约 37 GB」、方案放不放得下；放不下会标黄，开着时切换会直接拒绝。
 - **运行时自动复制**（默认开）：ComfyUI 开始跑一个工作流时（不管是在浏览器里点的还是命令行提交的），把它用到、还不在 SSD 上的模型复制过去，这次照旧从 Drive 读，下次加载就快了；SSD 放不下就提示，不复制。`cumulus run` 更进一步：提交前先复制完再跑（`--no-ssd` 跳过）。
 - **多个 Colab 账号**：「设置 → Colab 账号」列出每个账号的 CU 余额（每 15 分钟查一次，可以点「刷新余额」），控制台上点一下换成哪个账号开机（关机状态才能换）。添加账号：起个名字，点「添加账号」，浏览器打开 Google 登录页，选那个账号并允许，把页面上的授权码粘贴回来。colab 命令行自己只存一份令牌（macOS 钥匙串里的 `google-colab-cli / oauth_token`，这就是「主账号」，不受影响）；Cumulus 给它的 Python 换了一个钥匙串后端（`kit/cumulus_keyring.py`），其他账号的令牌照样存在钥匙串里，条目名是 `oauth_token@cumulus:<id>`，会话状态也按账号分开（`accounts/<id>/sessions.json`）。账号名字、邮箱和上次查到的余额存在 `accounts.json`（不含令牌）。删除账号会把它在钥匙串里的令牌一起删掉。开机后挂载 Drive 时，授权页里选的 Google 账号要能看到设置里的 ComfyUI 资料目录。
+- **不只是 ComfyUI**：设置里关掉「开机时启动 ComfyUI」（或 `cumulus up --no-comfy`）就只开 VM、挂 Drive，十几秒可用，当一台 GPU 机器用；之后需要再 `cumulus comfy start`。VM 上记着这台跑不跑 ComfyUI（`/content/.cumulus/mode`），重新接上时照旧。
+  - **传文件**：`push` / `pull` 用 tar 流走已有的 ssh 主连接，保留文件夹结构，路径里 `drive:x` 就是 Drive 的 `MyDrive/x`。实测上传约 8 MB/s、下载约 13 MB/s（受 Colab 的 ssh 通道限制），大数据集放 Drive 再 `fetch` 更快：`kit/fetch.py` 把大文件（≥ 64 MB）交给 `cp.py` 走 Drive API 多连接下载，小文件 16 线程并行从挂载目录复制，已有的跳过。
+  - **后台任务**：`job start` 在 VM 上用 setsid 起一个独立的会话（`kit/job.py`，每个任务一个目录 `/content/cumulus_jobs/<编号>/`，里面有命令、日志、退出码），ssh 断开、程序退出都不影响。状态每 3 秒随轮询读一次，界面上有列表、可以停止；有任务在跑就不算闲置。`--pull` 跑完后把结果拉回本机 `出图目录/jobs/<编号>-<名字>/`，`--down-after` 跑完（并拉回）后自动关机。
+  - **端口转发**：`forward <VM端口>` 在 ssh 主连接上加一条 `-L`（`ssh -O forward`），断线重连后自动补上。
+  - **关机前写完 Drive**：写进 Drive 的文件由 DriveFS 在后台上传，关机前在内核里调 `drive.flush_and_unmount()` 等它传完，避免 VM 释放时还没上传的文件丢失。
 - **从旧名字 Nimbus 升级**：第一次打开时把 `~/Library/Application Support/nimbus/` 整个搬到 `cumulus/`（设置、ssh 密钥都保留）；旧设置没写会话名的沿用旧的 `nimbus`，所以能直接接上正在跑的 VM；旧程序留下的 ssh 连接会被清掉。
 - **设置**保存在 `~/Library/Application Support/cumulus/config`（权限 600，里面有令牌）。
 
@@ -95,10 +107,11 @@ cumulus down                        # 同步出图后关机
 - `src/config.rs`：设置
 - `src/main.rs`：界面（控制台、模型、出图、日志、设置）、守护模式、自测
 - `src/cli.rs`、`src/control.rs`：命令行，以及掌管进程上的本机控制接口
+- `src/vmcli.rs`：命令行里和 ComfyUI 无关的部分：传文件、后台任务、端口转发
 - `src/accounts.rs`：多个 Colab 账号（名字、邮箱、余额）
 - `src/workflow.rs`：从工作流里找出用到的模型，和 Drive 上的模型对上
 - `skills/cumulus/SKILL.md`：给 AI 助手（Claude Code）的使用说明
-- `kit/boot.sh`、`kit/poll.py`、`kit/dl.py`、`kit/cp.py`：在 VM 上执行的脚本（编译时打进程序，每次通过 ssh 送过去）
+- `kit/boot.sh`、`kit/poll.py`、`kit/dl.py`、`kit/cp.py`、`kit/job.py`、`kit/fetch.py`：在 VM 上执行的脚本（编译时打进程序，每次通过 ssh 送过去）
 - `kit/cumulus_keyring.py`、`kit/whoami.py`：在本机给 colab 命令行用的按账号分开的钥匙串后端、查账号邮箱（编译时打进程序，运行时写到设置目录的 `pykit/`）
 - `src/theme.rs`、`src/anim.rs`、`src/input.rs`：沿用 prj22（Lithium）的主题、动画和输入框
 - `assets/cu.svg` → `tools/make-icon.sh assets/cu.svg` 生成 `assets/AppIcon.icns`（和 Lithium 同一套黑底粗体图标，缩写 Cu = 铜）

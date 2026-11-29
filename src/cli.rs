@@ -13,7 +13,7 @@ use crate::remote::{self, fmt_bytes, fmt_duration};
 
 pub const COMMANDS: &[&str] = &[
     "status", "up", "down", "drive-continue", "extend", "logs", "models", "download", "ssd", "tasks", "cancel", "rm-model", "outputs", "run", "workflows",
-    "interrupt", "exec", "config", "account", "accounts", "help",
+    "interrupt", "exec", "config", "account", "accounts", "push", "pull", "ls", "fetch", "job", "jobs", "forward", "comfy", "help",
 ];
 
 const HELP: &str = "\
@@ -72,6 +72,29 @@ Colab 账号（可以加好几个，各自的 CU 余额都能看）
   account rm <名字> --yes    删除账号（钥匙串里的令牌一起删）
   account cancel             取消正在进行的登录
 
+VM 与文件（训练、跑脚本等，不只是 ComfyUI）
+  路径：drive:<路径> = Google Drive 的「我的云端硬盘」（VM 上 /content/drive/MyDrive/<路径>）；
+        不以 / 开头的 VM 路径都相对 /content
+  up --no-comfy              只开 VM（挂 Drive），不装 ComfyUI；以后要用再 comfy start
+  comfy start                在开着的 VM 上安装并启动 ComfyUI
+  ls [VM路径]                列目录（默认 /content），比如 ls drive:datasets
+  push <本机路径>... <VM目录>  本机文件 / 文件夹传到 VM；目录写 drive:… 就是存进 Drive
+  pull <VM路径>... [本机目录]  VM（或 drive:…）上的文件 / 文件夹拉回本机，默认当前目录
+  fetch <drive:路径>... [VM目录]
+                             Drive 上的文件 / 文件夹复制到 VM 本地盘（默认 /content/data）。
+                             大文件走 Drive API 多连接，小文件并行复制，比直接读挂载目录快得多；
+                             训练前把数据集、权重放到本地盘，读得快
+  job start [--name 名字] [--cwd VM目录] [--pull VM路径] [--down-after] -- <命令...>
+                             在 VM 上后台运行命令（训练等），ssh 断了、电脑睡眠也照跑，输出写日志。
+                             --pull：跑完后把这个路径拉回本机（出图目录/jobs/<编号>-<名字>/）；
+                             --down-after：跑完（并拉回）后自动关机，省 CU。后台任务在跑时不会闲置关机
+  job list                   所有任务：状态、退出码、日志最后一行
+  job logs <编号> [-n 100] [-f]  看日志；-f 跟着输出，任务结束自动停
+  job wait <编号> [--timeout 秒]  等任务结束，退出码就是任务的退出码
+  job kill <编号>            停掉任务（整个进程组）
+  forward <VM端口> [本机端口]  把 VM 上的端口转发到本机（TensorBoard 6006、Jupyter 等）；
+                             forward 列出，forward --rm <VM端口> 取消
+
 其他
   exec <命令...>             在 VM 上执行 shell 命令（复用已有连接），退出码原样返回
   config                     查看设置；config set <键> <值> 修改（如 gpu、idle_min、max_hours、min_cu）
@@ -82,25 +105,50 @@ Colab 账号（可以加好几个，各自的 CU 余额都能看）
   cumulus exec nvidia-smi
 ";
 
-struct Args {
-    pos: Vec<String>,
-    json: bool,
-    no_wait: bool,
-    follow: bool,
-    comfy: bool,
-    refresh: bool,
-    yes: bool,
-    dry_run: bool,
-    no_ssd: bool,
-    from: Option<String>,
-    n: Option<usize>,
-    gpu: Option<String>,
-    name: Option<String>,
-    timeout: Option<u64>,
+pub(crate) struct Args {
+    pub pos: Vec<String>,
+    pub json: bool,
+    pub no_wait: bool,
+    pub follow: bool,
+    pub comfy: bool,
+    pub refresh: bool,
+    pub yes: bool,
+    pub dry_run: bool,
+    pub no_ssd: bool,
+    pub no_comfy: bool,
+    pub down_after: bool,
+    pub rm: bool,
+    pub from: Option<String>,
+    pub n: Option<usize>,
+    pub gpu: Option<String>,
+    pub name: Option<String>,
+    pub timeout: Option<u64>,
+    pub cwd: Option<String>,
+    pub pull: Option<String>,
 }
 
-fn parse(args: &[String]) -> Result<Args> {
-    let mut a = Args { pos: vec![], json: false, no_wait: false, follow: false, comfy: false, refresh: false, yes: false, dry_run: false, no_ssd: false, from: None, n: None, gpu: None, name: None, timeout: None };
+pub(crate) fn parse(args: &[String]) -> Result<Args> {
+    let mut a = Args {
+        pos: vec![],
+        json: false,
+        no_wait: false,
+        follow: false,
+        comfy: false,
+        refresh: false,
+        yes: false,
+        dry_run: false,
+        no_ssd: false,
+        no_comfy: false,
+        down_after: false,
+        rm: false,
+        from: None,
+        n: None,
+        gpu: None,
+        name: None,
+        timeout: None,
+        cwd: None,
+        pull: None,
+    };
     let mut it = args.iter();
     while let Some(x) = it.next() {
         let mut val = |flag: &str| it.next().cloned().ok_or_else(|| anyhow!("{flag} 后面要跟一个值"));
@@ -113,6 +161,11 @@ fn parse(args: &[String]) -> Result<Args> {
             "-y" | "--yes" => a.yes = true,
             "--dry-run" => a.dry_run = true,
             "--no-ssd" => a.no_ssd = true,
+            "--no-comfy" => a.no_comfy = true,
+            "--down-after" => a.down_after = true,
+            "--rm" => a.rm = true,
+            "--cwd" => a.cwd = Some(val("--cwd")?),
+            "--pull" => a.pull = Some(val("--pull")?),
             "--from" => a.from = Some(val("--from")?),
             "-n" => a.n = Some(val("-n")?.parse().map_err(|_| anyhow!("-n 要跟数字"))?),
             "--gpu" => a.gpu = Some(val("--gpu")?),
@@ -140,8 +193,16 @@ pub fn main(args: &[String]) -> i32 {
             }
         };
     }
-    let json = args.iter().any(|a| a == "--json");
-    let res = parse(&args[1..]).and_then(|a| run_cmd(cmd, &a));
+    // job start ... -- <命令>：-- 后面原样是要在 VM 上跑的命令
+    let (opts, tail) = match args[1..].iter().position(|x| x == "--") {
+        Some(i) if cmd == "job" => (&args[1..i + 1], Some(&args[i + 2..])),
+        _ => (&args[1..], None),
+    };
+    let json = opts.iter().any(|a| a == "--json");
+    let res = parse(opts).and_then(|a| match cmd {
+        "push" | "pull" | "ls" | "fetch" | "job" | "jobs" | "forward" | "comfy" => crate::vmcli::run(cmd, &a, tail),
+        _ => run_cmd(cmd, &a),
+    });
     match res {
         Ok(code) => code,
         Err(e) => {
@@ -237,7 +298,7 @@ fn run_cmd(cmd: &str, a: &Args) -> Result<i32> {
     }
 }
 
-fn emit(a: &Args, v: &Value, text: impl FnOnce() -> String) {
+pub(crate) fn emit(a: &Args, v: &Value, text: impl FnOnce() -> String) {
     if a.json {
         println!("{v}");
     } else {
@@ -263,8 +324,19 @@ fn status_text(v: &Value) -> String {
     if let Some(u) = v["comfy_url"].as_str() {
         o.push(format!("ComfyUI：{u}{}", if v["comfy_up"].as_bool() == Some(true) { "" } else { "（暂时连不上）" }));
     }
+    if v["phase"] == "running" && v["comfy_mode"] == false {
+        o.push(if v["comfy_booting"] == true { "ComfyUI：正在安装启动".into() } else { "ComfyUI：没有启动（cumulus comfy start）".to_string() });
+    }
     if let Some(u) = v["drive"]["auth_url"].as_str() {
         o.push(format!("等待 Google Drive 授权：{u}"));
+    }
+    let jobs = v["jobs"].as_array().cloned().unwrap_or_default();
+    if !jobs.is_empty() {
+        let running = jobs.iter().filter(|j| j["state"] == "running").count();
+        o.push(format!("后台任务：{running} 个在跑，共 {} 个（cumulus job list）", jobs.len()));
+    }
+    for f in v["forwards"].as_array().into_iter().flatten() {
+        o.push(format!("端口转发：{} → VM {}", f["url"].as_str().unwrap_or(""), f["remote"]));
     }
     let mut t = Vec::new();
     if let Some(s) = v["uptime_s"].as_u64() {
@@ -352,6 +424,9 @@ fn up(a: &Args) -> Result<i32> {
     if let Some(g) = &a.gpu {
         req["gpu"] = json!(g);
     }
+    if a.no_comfy {
+        req["comfy"] = json!(false);
+    }
     let r = call(req)?;
     if !a.json {
         if let Some(n) = r["note"].as_str() {
@@ -375,7 +450,9 @@ fn up(a: &Args) -> Result<i32> {
     let s = follow_until(&mut since, |p| matches!(p, "running" | "failed" | "off"), Duration::from_secs(a.timeout.unwrap_or(1800)))?;
     let ok = s["phase"] == "running";
     emit(a, &s, || {
-        if ok {
+        if ok && s["comfy_mode"] == false {
+            "VM 已就绪（没有启动 ComfyUI）".to_string()
+        } else if ok {
             format!("ComfyUI 已就绪：{}", s["comfy_url"].as_str().unwrap_or(""))
         } else {
             format!("开机没有成功：{}", s["phase_label"].as_str().unwrap_or(""))
@@ -842,18 +919,27 @@ fn config_text(v: &Value) -> String {
 // ------------------------------------------------------------------ 在 VM 上执行
 
 /// 复用掌管进程的 ssh 主连接执行命令（Colab 只允许一条连接，不能另开）
-fn exec(cmd: &str) -> Result<i32> {
+pub(crate) fn exec(cmd: &str) -> Result<i32> {
     if cmd.trim().is_empty() {
         bail!("用法：cumulus exec <命令>，例如 cumulus exec nvidia-smi");
     }
+    let (ssh, _) = vm_ssh()?;
+    let st = ssh.command(cmd).stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit()).status()?;
+    Ok(st.code().unwrap_or(1))
+}
+
+/// 等 VM 开好，复用掌管进程建好的 ssh 主连接（命令行自己不另开连接，Colab 只允许一条）
+pub(crate) fn vm_ssh() -> Result<(remote::Ssh, Value)> {
     let s = call(json!({"cmd": "wait_running"}))?;
+    if let Some(a) = s["account_id"].as_str() {
+        remote::set_account(a);
+    }
     let session = s["session"].as_str().unwrap_or("").to_string();
     let ssh = remote::Ssh::new(&session)?;
     if !ssh.alive() {
         bail!("没有连接到 VM（{}），先运行 cumulus up", s["phase_label"].as_str().unwrap_or(""));
     }
-    let st = ssh.command(cmd).stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit()).status()?;
-    Ok(st.code().unwrap_or(1))
+    Ok((ssh, s))
 }
 
 // ------------------------------------------------------------------ 跑工作流

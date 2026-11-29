@@ -10,6 +10,7 @@ mod remote;
 mod workflow;
 #[allow(dead_code)]
 mod theme;
+mod vmcli;
 
 use std::ops::Range;
 use std::path::PathBuf;
@@ -112,6 +113,7 @@ struct Cumulus {
     /// 设置页的开关（保存前的草稿）
     draft_mount: bool,
     draft_out_drive: bool,
+    draft_comfy: bool,
     dl_category: String,
     model_cat: Option<String>,
     confirm_delete: Option<(String, String)>,
@@ -267,6 +269,7 @@ impl Cumulus {
         Cumulus {
             draft_mount: cfg.mount_drive,
             draft_out_drive: cfg.output_to_drive,
+            draft_comfy: cfg.comfy,
             engine,
             page: Page::Home,
             seen: 0,
@@ -411,6 +414,7 @@ impl Cumulus {
         c.hf_token = t(&i.hf_token, cx);
         c.civitai_token = t(&i.civitai_token, cx);
         c.mount_drive = self.draft_mount;
+        c.comfy = self.draft_comfy;
         c.output_to_drive = self.draft_out_drive;
         if !errs.is_empty() {
             self.toast(format!("这些值不对：{}", errs.join("、")), true);
@@ -778,9 +782,16 @@ impl Cumulus {
             .child(match &phase {
                 Phase::Failed(m) => div().text_xs().text_color(theme::bad()).child(m.clone()),
                 Phase::Running => div().text_xs().text_color(theme::muted()).child(format!(
-                    "{} · 已开机 {} · ComfyUI 在 {url}",
+                    "{} · 已开机 {} · {}",
                     if s.hardware.is_empty() { cfg.gpu.clone() } else { s.hardware.clone() },
-                    s.up_since.map(|t| fmt_duration(t.elapsed().as_secs())).unwrap_or_default()
+                    s.up_since.map(|t| fmt_duration(t.elapsed().as_secs())).unwrap_or_default(),
+                    if s.comfy_mode {
+                        format!("ComfyUI 在 {url}")
+                    } else if s.comfy_booting {
+                        "正在安装启动 ComfyUI…".to_string()
+                    } else {
+                        "没有启动 ComfyUI".to_string()
+                    }
                 )),
                 Phase::Off => div().text_xs().text_color(theme::muted()).child(match &s.auto_stopped {
                     Some(r) => format!("上次因为「{r}」自动关机。选好 GPU 后点「开机」"),
@@ -792,7 +803,17 @@ impl Cumulus {
             });
 
         let mut actions = div().flex().items_center().gap_2().flex_shrink_0();
-        if running {
+        if running && !s.comfy_mode {
+            let booting = s.comfy_booting;
+            actions = actions.child(button("comfy-start", if booting { "正在启动 ComfyUI…" } else { "启动 ComfyUI" }, !booting).when(!booting, |d| {
+                d.on_click(cx.listener(|this, _, _, cx| {
+                    if let Err(e) = this.engine.start_comfy() {
+                        this.toast(e.to_string(), true);
+                    }
+                    cx.notify();
+                }))
+            }));
+        } else if running {
             let u2 = url.clone();
             actions = actions
                 .child(primary("open-comfy", "打开 ComfyUI ↗", theme::accent()).on_click(cx.listener(move |_, _, _, cx| cx.open_url(&u2))))
@@ -874,7 +895,9 @@ impl Cumulus {
         let steps = show_steps.then(|| {
             let cur = s.step.clone();
             let failed = matches!(phase, Phase::Failed(_));
-            div().flex().gap_1().children(STEPS.iter().filter(|(k, _)| *k != "drive" || cfg.mount_drive).map(|(k, name)| {
+            let bare = running && !s.comfy_mode && !s.comfy_booting;
+            let shown = |k: &str| !bare || s.steps_done.iter().any(|(d, _)| d == k);
+            div().flex().gap_1().children(STEPS.iter().filter(|(k, _)| (*k != "drive" || cfg.mount_drive) && shown(k)).map(|(k, name)| {
                 let done = s.steps_done.iter().find(|(d, _)| d == k).map(|(_, t)| *t);
                 let active = cur.as_deref() == Some(*k);
                 let (mark, color) = if done.is_some() {
@@ -960,7 +983,7 @@ impl Cumulus {
                     .child(mmss(l)),
                 None => div().text_2xl().font_weight(FontWeight::SEMIBOLD).text_color(theme::faint()).child("—"),
             })
-            .child(label(if cfg.idle_min == 0 { "闲置不关机".to_string() } else { format!("闲置 {} 分钟后关机（排队或 GPU 在算都算活动）", cfg.idle_min) }))
+            .child(label(if cfg.idle_min == 0 { "闲置不关机".to_string() } else { format!("闲置 {} 分钟后关机（排队、GPU 在算、后台任务在跑都算活动）", cfg.idle_min) }))
             .when_some(max_left, |d, l| d.child(label(format!("最长开机还剩 {}", fmt_duration(l.as_secs())))))
             .when(running && cfg.idle_min > 0, |d| {
                 d.child(div().pt_1().child(button("extend", "延长（重新计时）", true).on_click(cx.listener(|this, _, _, cx| {
@@ -994,7 +1017,7 @@ impl Cumulus {
                 .flex_1()
                 .min_w(px(220.))
                 .gap_2()
-                .child(div().flex().justify_between().child(label("VM")).child(label(if s.comfy_up { "ComfyUI 正常" } else { "ComfyUI 无响应" })))
+                .child(div().flex().justify_between().child(label("VM")).child(label(if !s.comfy_mode { "没有 ComfyUI" } else if s.comfy_up { "ComfyUI 正常" } else { "ComfyUI 无响应" })))
                 .child(div().flex().justify_between().text_xs().child("内存").child(format!("{} / {}", fmt_bytes(s.mem.0), fmt_bytes(s.mem.1))))
                 .child(bar("vm-mem", mp, theme::level(mp)))
                 .child(div().flex().justify_between().text_xs().child("磁盘").child(format!("{} / {}", fmt_bytes(s.disk.0), fmt_bytes(s.disk.1))))
@@ -1002,6 +1025,53 @@ impl Cumulus {
                 .child(label(match s.queue {
                     (0, 0) => "队列空闲".to_string(),
                     (r, p) => format!("正在生成 {r} 个，排队 {p} 个"),
+                }))
+        });
+
+        // ---- 后台任务和端口转发（命令行 cumulus job / forward 开的）
+        let jobs = s.jobs.clone();
+        let forwards = s.forwards.clone();
+        let jobs_card = (!jobs.is_empty() || !forwards.is_empty()).then(|| {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+            card()
+                .gap_2()
+                .child(label("后台任务（cumulus job）"))
+                .children(jobs.iter().rev().take(6).map(|j| {
+                    let color = match j.state.as_str() {
+                        "running" => theme::warn(),
+                        "done" if j.exit == Some(0) => theme::ok(),
+                        "killed" => theme::faint(),
+                        _ => theme::bad(),
+                    };
+                    let id = j.id.clone();
+                    let dur = (j.ended.unwrap_or(now) - j.started).max(0.0) as u64;
+                    div().flex().items_center().gap_3().py_1().border_t_1().border_color(theme::border())
+                        .child(div().size(px(8.)).flex_shrink_0().rounded_full().bg(color))
+                        .child(
+                            div().flex_1().min_w(px(0.)).flex().flex_col().gap_0p5()
+                                .child(div().flex().gap_2().text_sm()
+                                    .child(format!("{} · {}", j.id, j.name))
+                                    .child(div().text_xs().text_color(color).child(j.state_label()))
+                                    .child(label(fmt_duration(dur)))
+                                    .when(j.down_after, |d| d.child(label("跑完关机")))
+                                    .when(j.pull.is_some(), |d| d.child(label("跑完拉回"))))
+                                .when(!j.last.is_empty(), |d| d.child(mono().text_color(theme::muted()).overflow_hidden().whitespace_nowrap().text_ellipsis().child(j.last.clone()))),
+                        )
+                        .when(j.running(), |d| {
+                            d.child(button(SharedString::from(format!("job-kill-{}", j.id)), "停止", true).on_click(cx.listener(move |this, _, _, cx| {
+                                this.engine.job_kill(&id);
+                                this.toast("正在停止任务", false);
+                                cx.notify();
+                            })))
+                        })
+                }))
+                .children(forwards.iter().map(|&(l, r)| {
+                    let u = format!("http://127.0.0.1:{l}");
+                    let u2 = u.clone();
+                    div().flex().items_center().gap_2().py_1().border_t_1().border_color(theme::border()).text_xs()
+                        .child(label("端口转发"))
+                        .child(div().text_color(theme::accent()).cursor_pointer().id(SharedString::from(format!("fwd-{r}"))).child(u).on_click(cx.listener(move |_, _, _, cx| cx.open_url(&u2))))
+                        .child(label(format!("→ VM {r}")))
                 }))
         });
 
@@ -1048,6 +1118,7 @@ impl Cumulus {
             .child(head.children(steps))
             .children(auth)
             .child(div().flex().flex_wrap().gap_4().child(cu_card).child(idle_card).children(gpu_card).children(sys_card))
+            .children(jobs_card)
             .children(recent_card)
             .children(log_card)
             .into_any_element()
@@ -1529,6 +1600,8 @@ impl Cumulus {
             .child(
                 card()
                     .child(div().text_sm().font_weight(FontWeight::MEDIUM).pb_2().child("ComfyUI"))
+                    .child(row("开机时启动 ComfyUI", "关掉就只开 VM（挂 Drive），当 GPU 机器用：训练、跑脚本（命令行 cumulus job）。之后也可以在控制台点「启动 ComfyUI」", toggle("t-comfy", self.draft_comfy, if self.draft_comfy { "开" } else { "关" })
+                        .on_click(cx.listener(|this, _, _, cx| { this.draft_comfy = !this.draft_comfy; cx.notify(); })).into_any_element()))
                     .child(row("自定义节点", "开机时自动安装（git 地址，空格分隔）", i.custom_nodes.clone().into_any_element()))
                     .child(row("启动参数", "追加给 main.py，如 --highvram、--lowvram、--fast", i.extra_args.clone().into_any_element()))
                     .child(row("本机端口", "ComfyUI 转发到 127.0.0.1 的这个端口，被占用时自动换", i.local_port.clone().into_any_element()))

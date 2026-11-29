@@ -335,20 +335,27 @@ pub fn stop_session(name: &str) -> Result<()> {
 
 /// 在内核里执行一行代码，算作会话活动，防止 Colab 认为内核闲置
 pub fn heartbeat(name: &str) -> Result<()> {
+    kernel_exec(name, "import time; open('/content/.cumulus_heartbeat','w').write(str(time.time()))", 30).map(|_| ())
+}
+
+/// 在会话的内核（Jupyter）里执行 Python 代码，返回输出
+pub fn kernel_exec(name: &str, code: &str, timeout_secs: u64) -> Result<String> {
     let mut child = colab()
-        .args(["exec", "-s", name, "--timeout", "30"])
+        .args(["exec", "-s", name, "--timeout"])
+        .arg(timeout_secs.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
     if let Some(mut i) = child.stdin.take() {
-        let _ = i.write_all(b"import time; open('/content/.cumulus_heartbeat','w').write(str(time.time()))\n");
+        let _ = i.write_all(format!("{code}\n").as_bytes());
     }
-    let (ok, text) = wait_output(&mut child, Duration::from_secs(60))?;
+    let (ok, text) = wait_output(&mut child, Duration::from_secs(timeout_secs + 30))?;
+    let text = strip_ansi(&text);
     if !ok {
-        bail!("{}", last_lines(&strip_ansi(&text), 3));
+        bail!("{}", last_lines(&text, 3));
     }
-    Ok(())
+    Ok(text)
 }
 
 /// `colab drivemount`：需要浏览器授权时 CLI 会打印授权地址并等回车。
@@ -548,6 +555,122 @@ impl Ssh {
         }
         let st = child.wait()?;
         Ok(st.success())
+    }
+
+    /// 在主连接上加 / 撤一个端口转发：本机 127.0.0.1:local → VM 127.0.0.1:remote
+    pub fn forward(&self, local: u16, remote: u16, cancel: bool) -> Result<()> {
+        let out = self
+            .base()
+            .args(["-O", if cancel { "cancel" } else { "forward" }])
+            .arg("-L")
+            .arg(format!("127.0.0.1:{local}:127.0.0.1:{remote}"))
+            .arg(self.target())
+            .stdin(Stdio::null())
+            .output()?;
+        if !out.status.success() {
+            bail!("{}", last_lines(&String::from_utf8_lossy(&out.stderr), 2));
+        }
+        Ok(())
+    }
+
+    /// 本机文件 / 文件夹 → VM 上的目录（tar 流过已有连接，保留文件夹结构）。on_progress(已传字节)
+    pub fn push(&self, locals: &[PathBuf], dest: &str, mut on_progress: impl FnMut(u64)) -> Result<u64> {
+        let mut sent = 0u64;
+        for p in locals {
+            let p = std::fs::canonicalize(p).with_context(|| format!("本机没有 {}", p.display()))?;
+            let (Some(parent), Some(name)) = (p.parent(), p.file_name()) else { bail!("不能传 {}", p.display()) };
+            let mut tar = Command::new("/usr/bin/tar")
+                .env("COPYFILE_DISABLE", "1")
+                .args(["--no-xattrs", "--no-mac-metadata", "--uid", "0", "--gid", "0", "--uname", "root", "--gname", "root", "-cf", "-", "-C"])
+                .arg(parent)
+                .arg(name)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            let d = sh_quote(dest);
+            let mut ssh = self
+                .command(&format!("mkdir -p {d} && tar -xf - -C {d} --no-same-owner --warning=no-unknown-keyword"))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            let mut r = tar.stdout.take().ok_or_else(|| anyhow!("tar 没有输出"))?;
+            let mut w = ssh.stdin.take().ok_or_else(|| anyhow!("ssh 没有输入"))?;
+            let mut buf = vec![0u8; 1 << 20];
+            let res: Result<()> = (|| loop {
+                let n = r.read(&mut buf)?;
+                if n == 0 {
+                    return Ok(());
+                }
+                w.write_all(&buf[..n])?;
+                sent += n as u64;
+                on_progress(sent);
+            })();
+            drop(w);
+            let tar_ok = tar.wait()?.success();
+            let ssh_out = ssh.wait_with_output()?;
+            if !ssh_out.status.success() || res.is_err() {
+                bail!("上传 {} 失败：{}", name.to_string_lossy(), last_lines(&String::from_utf8_lossy(&ssh_out.stderr), 3));
+            }
+            if !tar_ok {
+                let mut e = String::new();
+                if let Some(mut x) = tar.stderr.take() {
+                    let _ = x.read_to_string(&mut e);
+                }
+                bail!("打包 {} 失败：{}", p.display(), last_lines(&e, 3));
+            }
+        }
+        Ok(sent)
+    }
+
+    /// VM 上的文件 / 文件夹 → 本机目录。on_progress(已传字节)
+    pub fn pull(&self, remotes: &[String], local_dir: &Path, mut on_progress: impl FnMut(u64)) -> Result<u64> {
+        std::fs::create_dir_all(local_dir)?;
+        let mut got = 0u64;
+        for r in remotes {
+            let r = r.trim_end_matches('/');
+            let (parent, name) = match r.rsplit_once('/') {
+                Some(("", n)) => ("/".to_string(), n.to_string()),
+                Some((p, n)) => (p.to_string(), n.to_string()),
+                None => (".".to_string(), r.to_string()),
+            };
+            let mut ssh = self
+                .command(&format!("cd {} && tar -cf - -- {}", sh_quote(&parent), sh_quote(&name)))
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            let mut tar = Command::new("/usr/bin/tar")
+                .args(["-xf", "-", "-C"])
+                .arg(local_dir)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            let mut rd = ssh.stdout.take().ok_or_else(|| anyhow!("ssh 没有输出"))?;
+            let mut w = tar.stdin.take().ok_or_else(|| anyhow!("tar 没有输入"))?;
+            let mut buf = vec![0u8; 1 << 20];
+            let res: Result<()> = (|| loop {
+                let n = rd.read(&mut buf)?;
+                if n == 0 {
+                    return Ok(());
+                }
+                w.write_all(&buf[..n])?;
+                got += n as u64;
+                on_progress(got);
+            })();
+            drop(w);
+            let ssh_out = ssh.wait_with_output()?;
+            let tar_out = tar.wait_with_output()?;
+            if !ssh_out.status.success() {
+                bail!("下载 {r} 失败：{}", last_lines(&String::from_utf8_lossy(&ssh_out.stderr), 3));
+            }
+            if !tar_out.status.success() || res.is_err() {
+                bail!("解包 {r} 失败：{}", last_lines(&String::from_utf8_lossy(&tar_out.stderr), 3));
+            }
+        }
+        Ok(got)
     }
 
     /// 把 VM 上的文件下载到本机（先写临时文件，完成后改名）
